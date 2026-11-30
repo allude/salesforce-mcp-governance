@@ -22,6 +22,7 @@ import {
 } from '../security/adminAuth.js';
 import { PORTAL_PASSWORD_MIN_LENGTH } from '../security/passwordPolicy.js';
 import { createLoginThrottle, loginThrottleKey } from '../security/loginThrottle.js';
+import { createFailureWindow } from '../security/failureWindow.js';
 import { generateTotpSecret, totpProvisioningUri, verifyTotp } from '../security/totp.js';
 import { createVerificationGate, VerificationBusyError } from '../salesforce/verificationGate.js';
 import type { PortalUserSummary } from '../types/governance.js';
@@ -428,6 +429,18 @@ adminRouter.get('/session', asyncRoute(async (req: Request, res: Response) => {
 // break-glass account out. Shared by sign-in and step-up, so step-up cannot be used to guess either.
 const loginThrottle = createLoginThrottle();
 
+// Wrong authenticator codes that came with the account's right password, per account (the throttle
+// key) however the caller connects. Only someone who has the password can add to it, so knowing a
+// username is not enough to keep the owner out. Once it is full no code is checked for that account
+// until the window ends: 10 an hour holds a password-holder to 240 of the million codes a day.
+export const AUTHENTICATOR_CODE_FAILURE_LIMIT = 10;
+export const AUTHENTICATOR_CODE_FAILURE_WINDOW_MS = 60 * 60 * 1000;
+const authenticatorCodeFailures = createFailureWindow({
+  windowMs: AUTHENTICATOR_CODE_FAILURE_WINDOW_MS,
+  max: AUTHENTICATOR_CODE_FAILURE_LIMIT,
+  maxKeys: 10_000,
+});
+
 // PBKDF2 runs on the libuv thread pool, which fetch's DNS lookups share. Behind the portal proxy there
 // is no per-client limit to lean on, so at most two hashes run at once and a flood waits or gets 503.
 const passwordHashGate = createVerificationGate({ maxConcurrent: 2, maxQueued: 32, maxWaitMs: 5_000 });
@@ -442,36 +455,55 @@ function passwordSignInClosedReason(): string | null {
 
 type SignInCheck =
   | { ok: true; user: PortalUserSummary }
-  | { ok: false; throttled: true }
-  | { ok: false; throttled: false; reason: string };
+  /**
+   * Refused. With `retryAfterMs` above 0 the account must wait (its backoff, or its code limit) and the
+   * answer is one 429 whichever factor was wrong. `failure` is set when the attempt was evaluated: it
+   * then counts against the account and is audited.
+   */
+  | { ok: false; retryAfterMs: number; failure?: string };
 
 /**
  * Both factors of a password sign-in. Production requires an authenticator code for every account;
- * elsewhere only enrolled accounts need one. While the account is throttled only an attempt with a
- * currently valid code is evaluated at all: it costs no PBKDF2, and since both factors must be right a
- * guesser learns nothing, while the owner gets in at once.
+ * elsewhere only enrolled accounts need one.
+ *
+ * While the account is in backoff (`waitMs`), an attempt that brings no code for an enrolled
+ * authenticator cannot succeed and is refused unread; one that does is evaluated, so the owner still
+ * gets in at once. The password is always checked before the code, so only a caller who has the
+ * password can learn anything about a code, and the wrong codes they send are capped per account
+ * (authenticatorCodeFailures), backoff or not.
  */
-async function checkSignIn(identifier: string, password: string, code: unknown, throttled: boolean): Promise<SignInCheck> {
-  if (throttled) {
+async function checkSignIn(
+  identifier: string,
+  password: string,
+  code: unknown,
+  accountKey: string,
+  waitMs: number
+): Promise<SignInCheck> {
+  const codeLimitWaitMs = authenticatorCodeFailures.retryAfterSeconds(accountKey) * 1000;
+  if (codeLimitWaitMs > 0) return { ok: false, retryAfterMs: Math.max(waitMs, codeLimitWaitMs) };
+  const hasCode = typeof code === 'string' && code !== '';
+  if (waitMs > 0) {
     const storedName = store.findPortalUsername(identifier);
-    const totp = storedName === undefined ? null : store.getPortalUserTotp(storedName);
-    if (!totp || verifyTotp(totp.secret, code, totp.lastStep) === null) return { ok: false, throttled: true };
+    const enrolled = storedName !== undefined && store.getPortalUserTotp(storedName) !== null;
+    if (!enrolled || !hasCode) return { ok: false, retryAfterMs: waitMs };
   }
   const user = await passwordHashGate.run(false, () => store.verifyPortalUserCredentials(identifier, password));
-  if (!user) return { ok: false, throttled: false, reason: 'wrong username or password' };
+  if (!user) return { ok: false, retryAfterMs: waitMs, failure: 'wrong username or password' };
   const totp = store.getPortalUserTotp(user.username);
   if (!totp) {
     return config.isProd
-      ? { ok: false, throttled: false, reason: 'no authenticator is enrolled, and production requires one (npm run portal:totp)' }
+      ? { ok: false, retryAfterMs: waitMs, failure: 'no authenticator is enrolled, and production requires one (npm run portal:totp)' }
       : { ok: true, user };
   }
   const step = verifyTotp(totp.secret, code, totp.lastStep);
   if (step === null) {
-    return { ok: false, throttled: false, reason: code ? 'wrong or expired authenticator code' : 'authenticator code missing' };
+    // A missing code is not a guess, so only a code that was sent counts toward the limit.
+    if (hasCode) authenticatorCodeFailures.record(accountKey);
+    return { ok: false, retryAfterMs: waitMs, failure: hasCode ? 'wrong or expired authenticator code' : 'authenticator code missing' };
   }
   // Compare-and-set, so a code cannot be used twice even by two requests racing.
   if (!store.consumePortalUserTotpStep(user.username, step)) {
-    return { ok: false, throttled: false, reason: 'authenticator code already used' };
+    return { ok: false, retryAfterMs: waitMs, failure: 'authenticator code already used' };
   }
   return { ok: true, user };
 }
@@ -489,7 +521,7 @@ async function signInOrRefuse(
   const waitMs = loginThrottle.retryAfterMs(throttleKey);
   let check: SignInCheck;
   try {
-    check = await checkSignIn(identifier, password, code, waitMs > 0);
+    check = await checkSignIn(identifier, password, code, throttleKey, waitMs);
   } catch (err) {
     if (err instanceof VerificationBusyError) {
       res.setHeader('Retry-After', '5');
@@ -502,26 +534,29 @@ async function signInOrRefuse(
     loginThrottle.recordSuccess(throttleKey);
     return check.user;
   }
-  if (check.throttled) {
-    const seconds = Math.max(1, Math.ceil(waitMs / 1000));
+  if (check.failure) {
+    loginThrottle.recordFailure(throttleKey);
+    const attemptedUsername = identifier.slice(0, 120);
+    store.recordPortalAdminLog({
+      adminUsername: attemptedUsername,
+      authMethod: 'password',
+      action: auditAction,
+      target: 'Portal Auth',
+      details:
+        auditAction === 'LOGIN_FAILED'
+          ? `Failed password login attempt for username "${attemptedUsername}" (${check.failure}).`
+          : `Failed step-up confirmation for "${attemptedUsername}" (${check.failure}).`,
+      ipAddress: req.ip || '127.0.0.1',
+      correlationId: correlationIdFor(res),
+    });
+  }
+  // While the account must wait, every refusal gets this answer, whichever factor was wrong.
+  if (check.retryAfterMs > 0) {
+    const seconds = Math.max(1, Math.ceil(check.retryAfterMs / 1000));
     res.setHeader('Retry-After', String(seconds));
     res.status(429).json({ error: `Too many failed sign-in attempts for this account; try again in ${seconds} seconds.` });
     return null;
   }
-  loginThrottle.recordFailure(throttleKey);
-  const attemptedUsername = identifier.slice(0, 120);
-  store.recordPortalAdminLog({
-    adminUsername: attemptedUsername,
-    authMethod: 'password',
-    action: auditAction,
-    target: 'Portal Auth',
-    details:
-      auditAction === 'LOGIN_FAILED'
-        ? `Failed password login attempt for username "${attemptedUsername}" (${check.reason}).`
-        : `Failed step-up confirmation for "${attemptedUsername}" (${check.reason}).`,
-    ipAddress: req.ip || '127.0.0.1',
-    correlationId: correlationIdFor(res),
-  });
   // One answer for every reason, so a guesser cannot tell a right password from a wrong code. A failed
   // step-up is 403: the session itself is still valid, and 401 would tell the portal it had ended.
   if (auditAction === 'REAUTH_FAILED') {

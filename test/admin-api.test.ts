@@ -440,7 +440,14 @@ describe('Admin REST API', () => {
       const now = Math.floor(Date.now() / 1000);
       // Every session cookie names a server-side record; this one is real, so only the cookie is forged.
       const jti = `forged-test-${crypto.randomBytes(6).toString('hex')}`;
-      store.createAdminSession({ jti, subject: 'admin', authMethod: 'local_bootstrap', nowMs: Date.now(), expiresAtMs: Date.now() + 3_600_000 });
+      store.createAdminSession({
+        jti,
+        subject: 'admin',
+        authMethod: 'local_bootstrap',
+        nowMs: Date.now(),
+        reauthenticatedAtMs: Date.now(),
+        expiresAtMs: Date.now() + 3_600_000,
+      });
       const claims = {
         jti,
         sub: 'portal_admin',
@@ -2303,6 +2310,20 @@ describe('Admin REST API', () => {
       assert.equal((await call(busy, 'GET', '/api/admin/session')).status, 429, 'the 301st request in the window');
       assert.equal((await call(other, 'GET', '/api/admin/session')).status, 200, 'same client IP, different session');
       assert.equal((await call({ ip }, 'GET', '/api/admin/session')).status, 200, 'same client IP, no session');
+    });
+
+    it('a made-up session cookie does not get a bucket of its own: it shares the client\'s anonymous one', async () => {
+      const ip = newClientIp();
+      const session = await signIn();
+      const madeUp = (i: number) => ({ ip, cookie: `${SESSION_COOKIE}=made-up-${i}` });
+
+      const statuses: number[] = [];
+      for (let i = 0; i < 300; i++) statuses.push((await call(madeUp(i), 'GET', '/api/admin/session')).status);
+      assert.deepEqual(statuses, new Array(300).fill(200));
+
+      assert.equal((await call(madeUp(300), 'GET', '/api/admin/session')).status, 429, 'a new made-up cookie is still the 301st request');
+      assert.equal((await call({ ip }, 'GET', '/api/admin/session')).status, 429, 'no cookie: the same bucket');
+      assert.equal((await call({ ...session, ip }, 'GET', '/api/admin/session')).status, 200, 'a signed-in session keeps its own bucket');
     });
 
     it('failed logins are limited to 60 per client: successful logins do not count, the 61st failure gets 429', async () => {
