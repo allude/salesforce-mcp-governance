@@ -39,10 +39,15 @@ export const STEP_UP_WINDOW_MS = 10 * 60 * 1000;
  * Starts an admin session: a server-side record (revocable, idle timeout) and a signed JWT cookie that
  * names it (`HttpOnly`, `SameSite=Lax`, `Secure` in prod). The cookie alone is never enough: logout,
  * a deleted account or an idle hour ends the record, and with it the cookie.
+ *
+ * `authenticatedAtMs` is when the holder last proved who they are, which opens the step-up window
+ * (requireRecentAuthentication). A password sign-in proved it just now, the default. An Okta sign-in
+ * passes the ID token's `auth_time`, since Okta may have reused a sign-in from hours ago.
  */
 export async function issueAdminSessionCookie(
   res: Response,
-  claims: Omit<AdminSessionClaims, 'csrfToken' | 'jti' | 'reauthenticatedAt'>
+  claims: Omit<AdminSessionClaims, 'csrfToken' | 'jti' | 'reauthenticatedAt'>,
+  options: { authenticatedAtMs?: number } = {}
 ): Promise<{ csrfToken: string }> {
   const csrfToken = crypto.randomBytes(24).toString('base64url');
   const jti = crypto.randomBytes(18).toString('base64url');
@@ -53,6 +58,7 @@ export async function issueAdminSessionCookie(
     subject: claims.authMethod === 'local_bootstrap' ? claims.email : claims.sub,
     authMethod: claims.authMethod,
     nowMs,
+    reauthenticatedAtMs: Math.min(options.authenticatedAtMs ?? nowMs, nowMs),
     expiresAtMs: nowMs + SESSION_ABSOLUTE_TIMEOUT_MS,
   });
   const token = await new jose.SignJWT({ ...claims, csrfToken })
@@ -91,6 +97,24 @@ export async function revokeAdminSessionFromRequest(req: Request): Promise<void>
     if (typeof payload.jti === 'string') store.revokeAdminSession(payload.jti);
   } catch {
     // nothing to revoke
+  }
+}
+
+/**
+ * The id of the session the request's cookie names, when the cookie is one this server signed. Reads
+ * nothing from the database. Rate-limit buckets use it, so a made-up cookie cannot buy a fresh bucket.
+ */
+export async function signedAdminSessionId(req: Request): Promise<string | null> {
+  const token = req.cookies?.[SESSION_COOKIE_NAME];
+  if (typeof token !== 'string' || !token) return null;
+  try {
+    const { payload } = await jose.jwtVerify(token, SECRET_KEY, {
+      issuer: 'salesforce-mcp-admin',
+      audience: 'salesforce-mcp-admin-portal',
+    });
+    return typeof payload.jti === 'string' && payload.jti ? payload.jti : null;
+  } catch {
+    return null;
   }
 }
 
@@ -442,12 +466,11 @@ export async function handleOktaCallback(req: Request, res: Response): Promise<v
     if (typeof payload.nonce !== 'string' || !timingSafeStringEqual(payload.nonce, String(flowClaims.nonce))) {
       throw new Error('OIDC nonce mismatch');
     }
+    // When Okta last authenticated the user (epoch seconds), 0 when the token does not say.
+    const authTime = typeof payload.auth_time === 'number' && Number.isFinite(payload.auth_time) ? payload.auth_time : 0;
     // A step-up asked Okta to authenticate the user again (max_age=0): the token must say it did.
-    if (flowClaims.reauth === true) {
-      const authTime = typeof payload.auth_time === 'number' ? payload.auth_time : 0;
-      if (Date.now() / 1000 - authTime > 5 * 60) {
-        throw new Error('Okta did not re-authenticate the user for the step-up sign-in');
-      }
+    if (flowClaims.reauth === true && Date.now() / 1000 - authTime > 5 * 60) {
+      throw new Error('Okta did not re-authenticate the user for the step-up sign-in');
     }
 
     const groups = Array.isArray(payload.groups) ? (payload.groups as string[]) : [];
@@ -472,15 +495,21 @@ export async function handleOktaCallback(req: Request, res: Response): Promise<v
     const email = String(payload.email || payload.preferred_username || payload.sub);
     const name = String(payload.name || email);
 
-    // Signing in again (also how an Okta admin steps up) replaces this browser's previous session.
+    // Signing in again (also how an Okta admin steps up) replaces this browser's previous session. The
+    // step-up window runs from Okta's own authentication, not from now: an ordinary sign-in that Okta
+    // completed from its existing session must not count as proving the user again.
     await revokeAdminSessionFromRequest(req);
-    await issueAdminSessionCookie(res, {
-      sub: String(payload.sub),
-      email,
-      name,
-      authMethod: 'okta_oidc',
-      groups,
-    });
+    await issueAdminSessionCookie(
+      res,
+      {
+        sub: String(payload.sub),
+        email,
+        name,
+        authMethod: 'okta_oidc',
+        groups,
+      },
+      { authenticatedAtMs: authTime * 1000 }
+    );
 
     store.recordPortalAdminLog({
       adminUsername: email,

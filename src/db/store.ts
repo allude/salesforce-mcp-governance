@@ -1810,13 +1810,21 @@ export const store = {
   // ---------------------------------------------------------------------------------------------
   // Admin sessions (server-side record of each session cookie; see security/adminAuth.ts)
   // ---------------------------------------------------------------------------------------------
-  createAdminSession(input: { jti: string; subject: string; authMethod: string; nowMs: number; expiresAtMs: number }): void {
+  /** `reauthenticatedAtMs`: when the holder last proved who they are, which may be before the session started. */
+  createAdminSession(input: {
+    jti: string;
+    subject: string;
+    authMethod: string;
+    nowMs: number;
+    reauthenticatedAtMs: number;
+    expiresAtMs: number;
+  }): void {
     // Expired and long-revoked rows are pruned as new sessions start, so the table stays small.
     db.prepare('DELETE FROM admin_sessions WHERE expires_at < ?').run(input.nowMs);
     db.prepare(`
       INSERT INTO admin_sessions (jti, subject, auth_method, created_at, last_seen_at, reauthenticated_at, expires_at, revoked_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, NULL)
-    `).run(input.jti, input.subject, input.authMethod, input.nowMs, input.nowMs, input.nowMs, input.expiresAtMs);
+    `).run(input.jti, input.subject, input.authMethod, input.nowMs, input.nowMs, input.reauthenticatedAtMs, input.expiresAtMs);
   },
 
   getAdminSession(jti: string): AdminSessionRecord | null {

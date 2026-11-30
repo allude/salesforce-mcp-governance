@@ -8,7 +8,7 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import * as jose from 'jose';
 import { store } from '../src/db/store.js';
-import { startTestServer, type TestServer } from './helpers/server.js';
+import { adminFetch, startTestServer, type AdminSession, type TestServer } from './helpers/server.js';
 
 const CLIENT_ID = 'okta-test-client';
 const ADMIN_GROUP = 'MCP-Admins';
@@ -242,6 +242,34 @@ describe('admin group, step-up and the callback limiter', () => {
     const accepted = await callback({ code: 'code-fresh', state: fresh.state }, fresh.cookie);
     assert.equal(accepted.headers.get('location'), '/');
     assert.ok(sessionCookieOf(accepted), 'a session cookie is issued');
+  });
+
+  /** Completes an ordinary (not step-up) Okta sign-in whose ID token carries `claims`; returns the session. */
+  async function signInWithOkta(claims: Record<string, unknown>): Promise<AdminSession> {
+    const login = await startLogin();
+    nextIdToken = await signIdToken({ nonce: login.nonce, ...claims });
+    const res = await callback({ code: `code-${crypto.randomBytes(4).toString('hex')}`, state: login.state }, login.cookie);
+    assert.equal(res.headers.get('location'), '/');
+    const cookie = (sessionCookieOf(res) || '').split(';')[0];
+    const session = await (await fetch(`${server.baseUrl}/api/admin/session`, { headers: { Cookie: cookie } })).json();
+    return { cookie, csrfToken: session.csrfToken };
+  }
+
+  test('an ordinary Okta sign-in opens security changes only when Okta authenticated the user just now', async () => {
+    const change = { apiVersion: store.getSalesforceSettings().apiVersion };
+    const nowSeconds = Math.floor(Date.now() / 1000);
+    const cases: Array<[string, Record<string, unknown>, number]> = [
+      ['Okta reused a sign-in from an hour ago', { auth_time: nowSeconds - 3600 }, 403],
+      ['the ID token does not say when Okta authenticated', {}, 403],
+      ['Okta authenticated the user seconds ago', { auth_time: nowSeconds - 5 }, 200],
+    ];
+    for (const [label, claims, expected] of cases) {
+      const session = await signInWithOkta(claims);
+      assert.equal((await adminFetch(server.baseUrl, session, '/api/admin/overview')).status, 200, `${label}: the session works`);
+      const res = await adminFetch(server.baseUrl, session, '/api/admin/sf-settings', { method: 'PUT', body: change });
+      assert.equal(res.status, expected, `${label}: ${JSON.stringify(res.body)}`);
+      if (expected === 403) assert.equal(res.body.code, 'REAUTH_REQUIRED', label);
+    }
   });
 
   test('only failed callbacks count toward the per-client limit, and starting a sign-in is never limited', async () => {

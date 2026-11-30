@@ -13,6 +13,7 @@ import {
   handleOktaLoginRedirect,
   handleOktaCallback,
   requireAdminAuth,
+  signedAdminSessionId,
 } from './security/adminAuth.js';
 import { adminRouter, recordObjectSyncFailure } from './routes/adminRoutes.js';
 import { hashToken } from './security/crypto.js';
@@ -123,16 +124,17 @@ const loginLimiter = rateLimit({
 });
 
 // Behind the portal proxy every request can share one IP (TRUST_PROXY=false), so callers that
-// identify themselves get their own bucket: admins by session cookie, MCP clients by bearer token.
-// Anonymous traffic is keyed by IP and cannot use up an authenticated caller's allowance.
+// identify themselves get their own bucket: admins by a session cookie this server signed, MCP
+// clients by bearer token. Anonymous traffic, a made-up session cookie included, is keyed by IP and
+// cannot use up an authenticated caller's allowance.
 const adminApiLimiter = rateLimit({
   windowMs: 1 * 60 * 1000,
   max: 300,
   standardHeaders: true,
   legacyHeaders: false,
-  keyGenerator: (req: Request) => {
-    const session = req.cookies?.sf_mcp_admin_session;
-    return typeof session === 'string' && session ? `session:${hashToken(session)}` : `ip:${rateLimitIpKey(req.ip)}`;
+  keyGenerator: async (req: Request) => {
+    const sessionId = await signedAdminSessionId(req);
+    return sessionId ? `session:${sessionId}` : `ip:${rateLimitIpKey(req.ip)}`;
   },
   message: { error: 'Too many requests, please slow down.' },
 });

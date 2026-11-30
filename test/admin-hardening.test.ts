@@ -8,6 +8,7 @@ import crypto from 'node:crypto';
 import { config } from '../src/config.js';
 import { store } from '../src/db/store.js';
 import { isLoopbackHost } from '../src/index.js';
+import { AUTHENTICATOR_CODE_FAILURE_LIMIT, AUTHENTICATOR_CODE_FAILURE_WINDOW_MS } from '../src/routes/adminRoutes.js';
 import { base32Encode, generateTotpSecret, totpCode, totpStep, verifyTotp } from '../src/security/totp.js';
 import { adminFetch, loginAsAdmin, startTestServer, type AdminSession, type TestServer } from './helpers/server.js';
 
@@ -67,6 +68,23 @@ async function signIn(username: string, password: string, totp?: string) {
 /** The current code, then the code of the step after it (a code is single-use, so a second sign-in needs another step). */
 const codeNow = (secret: string) => totpCode(secret, totpStep());
 const codeNext = (secret: string) => totpCode(secret, totpStep() + 1);
+
+/** A six-digit code that none of the steps around now accepts, so a test that runs across a step boundary still sends a wrong one. */
+function wrongCodeFor(secret: string): string {
+  const step = totpStep();
+  const near = new Set([-2, -1, 0, 1, 2, 3].map((offset) => totpCode(secret, step + offset)));
+  for (let n = 0; ; n++) {
+    const candidate = String(n).padStart(6, '0');
+    if (!near.has(candidate)) return candidate;
+  }
+}
+
+/** Portal Admin log rows written while `fn` ran. */
+async function newLogRows(fn: () => Promise<unknown>) {
+  const before = new Set(store.getPortalAdminLogs(500).map((row) => row.id));
+  await fn();
+  return store.getPortalAdminLogs(500).filter((row) => !before.has(row.id));
+}
 
 /** Runs `fn` with Date.now() shifted by `offsetMs`; the server shares this process and its clock. */
 async function withClockOffset<T>(offsetMs: number, fn: () => Promise<T>): Promise<T> {
@@ -169,6 +187,57 @@ describe('password sign-in with an authenticator', () => {
 
     const withCode = await signIn(account.username, account.password, codeNow(account.secret));
     assert.equal(withCode.status, 200, JSON.stringify(withCode.body));
+  });
+
+  test('in backoff every refusal gets the same answer, so a valid code with a wrong password reveals nothing', async (t) => {
+    const account = createAccount(t, { totp: true });
+    // 11 counted failures put the account at the 30-second cap, so every answer below names the same wait.
+    for (let i = 0; i < 11; i++) await signIn(account.username, 'wrong-password', '000000');
+
+    const code = codeNow(account.secret);
+    const wrongPassword = await signIn(account.username, 'wrong-password', code);
+    const wrongCode = await signIn(account.username, account.password, wrongCodeFor(account.secret));
+    assert.equal(wrongPassword.status, 429, JSON.stringify(wrongPassword.body));
+    assert.equal(wrongCode.status, 429, JSON.stringify(wrongCode.body));
+    assert.deepEqual(wrongPassword.body, wrongCode.body);
+    assert.equal(wrongPassword.headers.get('retry-after'), wrongCode.headers.get('retry-after'));
+
+    const owner = await signIn(account.username, account.password, code);
+    assert.equal(owner.status, 200, 'the refused attempt did not use up the code, and the owner gets in at once');
+  });
+
+  test('wrong codes sent with the right password are capped per account, then no code is checked until the window ends', async (t) => {
+    const account = createAccount(t, { totp: true });
+    const wrong = wrongCodeFor(account.secret);
+    const rows = await newLogRows(async () => {
+      for (let i = 0; i < AUTHENTICATOR_CODE_FAILURE_LIMIT; i++) {
+        const res = await signIn(account.username, account.password, wrong);
+        assert.ok(res.status === 401 || res.status === 429, `guess ${i + 1}: ${res.status}`);
+      }
+    });
+    assert.equal(
+      rows.filter((row) => row.action === 'LOGIN_FAILED' && /wrong or expired authenticator code/.test(row.details)).length,
+      AUTHENTICATOR_CODE_FAILURE_LIMIT,
+      'every guess, in backoff or not, was counted and audited'
+    );
+
+    const capped = await signIn(account.username, account.password, codeNow(account.secret));
+    assert.equal(capped.status, 429, 'even the right code is refused once the limit is reached');
+    assert.ok(Number(capped.headers.get('retry-after')) > 30 * 60, `retry-after ${capped.headers.get('retry-after')}`);
+
+    await withClockOffset(AUTHENTICATOR_CODE_FAILURE_WINDOW_MS + 1000, async () => {
+      const later = await signIn(account.username, account.password, codeNow(account.secret));
+      assert.equal(later.status, 200, JSON.stringify(later.body));
+    });
+  });
+
+  test('a caller without the password cannot use up the code limit and keep the owner out', async (t) => {
+    const account = createAccount(t, { totp: true });
+    for (let i = 0; i < AUTHENTICATOR_CODE_FAILURE_LIMIT + 5; i++) {
+      await signIn(account.username, 'wrong-password', wrongCodeFor(account.secret));
+    }
+    const owner = await signIn(account.username, account.password, codeNow(account.secret));
+    assert.equal(owner.status, 200, JSON.stringify(owner.body));
   });
 
   test('production with Okta on refuses password sign-in unless BREAK_GLASS_ENABLED, and logs a break-glass sign-in', async (t) => {
